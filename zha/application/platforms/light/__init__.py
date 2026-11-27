@@ -1313,6 +1313,148 @@ class HueLight(Light):
     )
 
 
+# Philips Hue manufacturer-specific cluster, added to supported models by the
+# `PhilipsHueLightCluster` quirk in zha-quirks (zhaquirks/philips/hue_light.py)
+PHILIPS_HUE_LIGHT_CLUSTER_ID = 0xFC03
+
+
+@register_entity(OnOff.cluster_id)
+class HueEffectLight(HueLight):
+    """Hue light with firmware effects, controlled via the Hue cluster (0xFC03).
+
+    Based on zigpy/zha#355. Effect IDs follow zigbee-herdsman-converters
+    (src/lib/philips.ts). Not every Hue model supports every effect; a light
+    ignores effects its firmware doesn't have.
+    """
+
+    # Effect name -> Hue effect type byte
+    HUE_EFFECTS: dict[str, int] = {
+        "candle": 0x01,
+        "fireplace": 0x02,
+        "prism": 0x03,
+        "sparkle": 0x0A,
+        "opal": 0x0B,
+        "glisten": 0x0C,
+        "underwater": 0x0E,
+        "cosmos": 0x0F,
+        "sunbeam": 0x10,
+        "enchant": 0x11,
+    }
+
+    _cluster_match = ClusterMatch(
+        server_clusters=frozenset({OnOff.cluster_id, PHILIPS_HUE_LIGHT_CLUSTER_ID}),
+        optional_server_clusters=frozenset({Color.cluster_id, LevelControl.cluster_id}),
+        manufacturers=frozenset({"Philips", "Signify Netherlands B.V."}),
+        profile_device_types=LIGHT_PROFILE_DEVICE_TYPES,
+        # Preferred over HueLight (priority 1) when the Hue cluster is present
+        feature_priority=(PlatformFeatureGroup.LIGHT_OR_SWITCH_OR_SHADE, 2),
+    )
+
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        device: Device,
+        **kwargs,
+    ) -> None:
+        """Initialize the Hue effect light."""
+        self._hue_light_cluster = endpoint.zigpy_endpoint.in_clusters[
+            PHILIPS_HUE_LIGHT_CLUSTER_ID
+        ]
+        # Tracked separately from `_effect`, which the base class resets to
+        # EFFECT_OFF whenever polling reads `color_loop_active == 0`
+        self._hue_effect: str = EFFECT_OFF
+        super().__init__(endpoint=endpoint, device=device, **kwargs)
+
+    def recompute_capabilities(self) -> None:
+        """Recompute capabilities, adding the Hue effects."""
+        super().recompute_capabilities()
+        self._supported_features |= LightEntityFeature.EFFECT
+        assert self._effect_list is not None
+        self._effect_list.extend(self.HUE_EFFECTS)
+
+    @property
+    def effect(self) -> str:
+        """Return the current effect."""
+        if self._hue_effect != EFFECT_OFF:
+            return self._hue_effect
+        return self._effect
+
+    def restore_external_state_attributes(self, **kwargs: Any) -> None:
+        """Restore state, keeping a persisted Hue effect in `_hue_effect`."""
+        super().restore_external_state_attributes(**kwargs)
+        if self._effect in self.HUE_EFFECTS:
+            self._hue_effect = self._effect
+            self._effect = EFFECT_OFF
+
+    async def _async_send_hue_effect(self, effect: str | None) -> None:
+        """Start a Hue effect (turning the light on), or stop it if None."""
+        if effect is None:
+            # flags 0x0020 (effect type), effect type 0x00 = none
+            payload = bytes([0x20, 0x00, 0x00])
+        else:
+            # flags 0x0021 (on/off + effect type), on = 1, effect type
+            payload = bytes([0x21, 0x00, 0x01, self.HUE_EFFECTS[effect]])
+        await self._hue_light_cluster.multicolor(data=payload)
+
+    async def async_turn_on(
+        self,
+        *,
+        transition: float | None = None,
+        brightness: int | None = None,
+        effect: str | None = None,
+        flash: FlashMode | None = None,
+        color_temp: int | None = None,
+        xy_color: tuple[float, float] | None = None,
+    ) -> None:
+        """Turn the entity on, handling Hue effects."""
+        color_requested = color_temp is not None or xy_color is not None
+
+        if effect in self.HUE_EFFECTS:
+            # Color first: the effect then runs in that color
+            if color_requested or self._effect == EFFECT_COLORLOOP:
+                await super().async_turn_on(
+                    transition=transition,
+                    effect=EFFECT_OFF,
+                    color_temp=color_temp,
+                    xy_color=xy_color,
+                )
+            await self._async_send_hue_effect(effect)
+            self._hue_effect = effect
+            self._state = True
+            # Starting an effect resets brightness, so set brightness afterwards
+            if brightness is not None or flash is not None:
+                await super().async_turn_on(
+                    transition=transition, brightness=brightness, flash=flash
+                )
+            self.maybe_emit_state_changed_event()
+            return
+
+        if self._hue_effect != EFFECT_OFF:
+            if effect is not None:
+                # EFFECT_OFF or another effect (e.g. colorloop) was requested
+                await self._async_send_hue_effect(None)
+                self._hue_effect = EFFECT_OFF
+            elif color_requested:
+                # Setting a color stops the effect on the light itself
+                self._hue_effect = EFFECT_OFF
+            # Brightness-only changes keep the effect running
+
+        await super().async_turn_on(
+            transition=transition,
+            brightness=brightness,
+            effect=effect,
+            flash=flash,
+            color_temp=color_temp,
+            xy_color=xy_color,
+        )
+
+    async def async_turn_off(self, *, transition: float | None = None) -> None:
+        """Turn the entity off."""
+        await super().async_turn_off(transition=transition)
+        self._hue_effect = EFFECT_OFF
+        self.maybe_emit_state_changed_event()
+
+
 @register_entity(OnOff.cluster_id)
 class ForceOnLight(Light):
     """Representation of a light which does not respect on/off for move_to_level_with_on_off commands."""
