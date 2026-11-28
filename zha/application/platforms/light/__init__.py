@@ -1363,11 +1363,19 @@ class HueEffectLight(HueLight):
         # Tracked separately from `_effect`, which the base class resets to
         # EFFECT_OFF whenever polling reads `color_loop_active == 0`
         self._hue_effect: str = EFFECT_OFF
+        # Without the quirk, 0xFC03 is an unknown cluster with no `multicolor`
+        # command; behave like a plain HueLight then
+        command_defs = getattr(self._hue_light_cluster, "ServerCommandDefs", None)
+        self._hue_effects_supported: bool = command_defs is not None and hasattr(
+            command_defs, "multicolor"
+        )
         super().__init__(endpoint=endpoint, device=device, **kwargs)
 
     def recompute_capabilities(self) -> None:
         """Recompute capabilities, adding the Hue effects."""
         super().recompute_capabilities()
+        if not self._hue_effects_supported:
+            return
         self._supported_features |= LightEntityFeature.EFFECT
         assert self._effect_list is not None
         self._effect_list.extend(self.HUE_EFFECTS)
@@ -1383,7 +1391,8 @@ class HueEffectLight(HueLight):
         """Restore state, keeping a persisted Hue effect in `_hue_effect`."""
         super().restore_external_state_attributes(**kwargs)
         if self._effect in self.HUE_EFFECTS:
-            self._hue_effect = self._effect
+            if self._hue_effects_supported:
+                self._hue_effect = self._effect
             self._effect = EFFECT_OFF
 
     async def _async_send_hue_effect(self, effect: str | None) -> None:
@@ -1408,6 +1417,17 @@ class HueEffectLight(HueLight):
     ) -> None:
         """Turn the entity on, handling Hue effects."""
         color_requested = color_temp is not None or xy_color is not None
+
+        if not self._hue_effects_supported:
+            await super().async_turn_on(
+                transition=transition,
+                brightness=brightness,
+                effect=effect,
+                flash=flash,
+                color_temp=color_temp,
+                xy_color=xy_color,
+            )
+            return
 
         if effect in self.HUE_EFFECTS:
             # Color first: the effect then runs in that color
